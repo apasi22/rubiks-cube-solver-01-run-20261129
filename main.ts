@@ -349,6 +349,51 @@ function buildTwistFlipPrune(twistMove, flipMove) {
   return dist;
 }
 
+// Combined slice+twist and slice+flip prune tables (the cubejs/Kociemba approach):
+// distance to (twist=0 AND slice=494) and to (flip=0 AND slice=494). The phase-1
+// heuristic becomes max(twistFlip, sliceTwist, sliceFlip): each joint table is
+// sharper than the single-coordinate tables it replaces, so the phase-1 search
+// prunes harder. 2187*495 = 1,082,565 and 2048*495 = 1,013,760 states; BFS with
+// the twist/flip and sliceComb move tables.
+function buildSliceTwistPrune(twistMove, sliceCombMove) {
+  const N = 2187 * 495;
+  const dist = new Int8Array(N).fill(-1);
+  const START = 494; // twist=0, slice=494 (solved)
+  dist[START] = 0;
+  const queue = new Int32Array(N);
+  let head = 0, tail = 0;
+  queue[tail++] = START;
+  while (head < tail) {
+    const st = queue[head++];
+    const tw = (st / 495) | 0, sl = st % 495;
+    const d = dist[st] + 1;
+    for (let m = 0; m < 18; m++) {
+      const ns = twistMove[m][tw] * 495 + sliceCombMove[m][sl];
+      if (dist[ns] < 0) { dist[ns] = d; queue[tail++] = ns; }
+    }
+  }
+  return dist;
+}
+function buildSliceFlipPrune(flipMove, sliceCombMove) {
+  const N = 2048 * 495;
+  const dist = new Int8Array(N).fill(-1);
+  const START = 494; // flip=0, slice=494 (solved)
+  dist[START] = 0;
+  const queue = new Int32Array(N);
+  let head = 0, tail = 0;
+  queue[tail++] = START;
+  while (head < tail) {
+    const st = queue[head++];
+    const fl = (st / 495) | 0, sl = st % 495;
+    const d = dist[st] + 1;
+    for (let m = 0; m < 18; m++) {
+      const ns = flipMove[m][fl] * 495 + sliceCombMove[m][sl];
+      if (dist[ns] < 0) { dist[ns] = d; queue[tail++] = ns; }
+    }
+  }
+  return dist;
+}
+
 // Combined phase-2 prune tables: distance to solve (corner permutation + E-slice
 // permutation) jointly, and (U/D edge permutation + E-slice permutation) jointly.
 // The max of the single-coordinate tables underestimates phase-2 badly (a 14-move
@@ -429,6 +474,8 @@ function getTables() {
     edgePrune: bfsPrune(40320, edgeMove2, 10, 0),
     slicePermPrune: bfsPrune(24, slicePermMove2, 10, 0),
     twistFlipPrune: buildTwistFlipPrune(twistMove, flipMove),
+    sliceTwistPrune: buildSliceTwistPrune(twistMove, sliceCombMove),
+    sliceFlipPrune: buildSliceFlipPrune(flipMove, sliceCombMove),
     cornerSlicePrune: buildCornerSlicePrune(cornerMove2, slicePermMove2),
     edgeSlicePrune: buildEdgeSlicePrune(edgeMove2, slicePermMove2),
   };
@@ -469,7 +516,7 @@ function loadPhase2Coords() {
 // callers check STOP / ENUM_STOP.
 let ENUM_STOP = false;
 function dfs1(depth, maxDepth, lastFace, onSol) {
-  const h1 = Math.max(T.twistFlipPrune[S.twist * 2048 + S.flip], T.sliceCombPrune[S.slice]);
+  const h1 = Math.max(T.twistFlipPrune[S.twist * 2048 + S.flip], T.sliceTwistPrune[S.twist * 495 + S.slice], T.sliceFlipPrune[S.flip * 495 + S.slice]);
   if (h1 === 0) {
     if (!onSol(depth)) ENUM_STOP = true;
     return;
@@ -479,15 +526,18 @@ function dfs1(depth, maxDepth, lastFace, onSol) {
   for (let m = 0; m < 18; m++) {
     if (ENUM_STOP || STOP) return;
     const face = (m / 3) | 0;
-    if (face === lastFace) continue;
+    // No face twice running; opposite faces only in canonical order (U then D,
+    // R then L, F then B): the reverse adjacent pair is the same transformation,
+    // so enumerating one order is complete and cuts the branching factor.
+    if (face === lastFace || face === lastFace - 3) continue;
     const ot = S.twist, of = S.flip, os = S.slice;
-    applyMove(S.cp, S.co, S.ep, S.eo, m);
+    // Coordinate-only: the cubie is NOT maintained in the phase-1 search (the
+    // endpoint's phase-2 coordinates are replayed on demand by endpointH2).
     S.twist = T.twistMove[m][ot];
     S.flip = T.flipMove[m][of];
     S.slice = T.sliceCombMove[m][os];
     stack1[depth] = m;
     dfs1(depth + 1, maxDepth, face, onSol);
-    applyMove(S.cp, S.co, S.ep, S.eo, MOVE_INV[m]);
     S.twist = ot; S.flip = of; S.slice = os;
   }
 }
@@ -502,9 +552,9 @@ function dfs2(depth, maxDepth, lastFace) {
   for (let i = 0; i < 10; i++) {
     const m = P2[i];
     const face = (m / 3) | 0;
-    if (face === lastFace) continue;
+    if (face === lastFace || face === lastFace - 3) continue;
     const oc = S.cperm, oe = S.eperm, os = S.sperm;
-    applyMove(S.cp, S.co, S.ep, S.eo, m);
+    // Coordinate-only: the cubie is NOT maintained in the phase-2 search.
     S.cperm = T.cornerMove2[i][oc];
     S.eperm = T.edgeMove2[i][oe];
     S.sperm = T.slicePermMove2[i][os];
@@ -512,7 +562,6 @@ function dfs2(depth, maxDepth, lastFace) {
     const r = dfs2(depth + 1, maxDepth, face);
     if (r >= 0) return r;
     if (r === -2) return -2;
-    applyMove(S.cp, S.co, S.ep, S.eo, MOVE_INV[m]);
     S.cperm = oc; S.eperm = oe; S.sperm = os;
   }
   return -1;
@@ -539,28 +588,52 @@ function applyMovesToCubie(c, moves) {
   return { cp, co, ep, eo };
 }
 
+// Scratch cubie for replaying a phase-1 path (no allocation per endpoint).
+const _ecp = new Array(8), _eco = new Array(8), _eep = new Array(12), _eeo = new Array(12);
+// Phase-2 lower bound h2 for the cube reached by applying stack1[0..depth) to `cube`.
+// The coordinate-only phase-1 search does not maintain the cubie, so the endpoint's
+// phase-2 coordinates are computed by replaying the (short) path on a scratch cubie.
+// Endpoints are rare next to interior nodes, so the replay is cheap.
+function endpointH2(cube, depth) {
+  for (let t = 0; t < 8; t++) { _ecp[t] = cube.cp[t]; _eco[t] = cube.co[t]; }
+  for (let t = 0; t < 12; t++) { _eep[t] = cube.ep[t]; _eeo[t] = cube.eo[t]; }
+  for (let i = 0; i < depth; i++) applyMove(_ecp, _eco, _eep, _eeo, stack1[i]);
+  const cp = cornerPermOf(_ecp), ep = edgePermOf(_eep), sp = slicePermOf(_eep);
+  return Math.max(T.cornerSlicePrune[cp * 24 + sp], T.edgeSlicePrune[ep * 24 + sp]);
+}
+
 // First valid solution (standard two-phase): enumerate phase-1 endpoints (shortest
 // phase-1 first) and take the first whose phase-2 completes. Returns move list or null.
+// Per-candidate phase-2 node cap: a phase-2 attempt whose heuristic badly
+// underestimates its true distance explores a huge tree and finds nothing.
+// Capping each attempt abandons those cheaply and spends the nodes on more
+// candidates instead. (Measured: most attempts use <1k nodes; failures run 3-8k.)
+const P2_CAP = 3000;
+
 function solveFirst(cube) {
   if (!T) T = getTables();
   loadCube(cube);
-  const h1 = Math.max(T.twistFlipPrune[S.twist * 2048 + S.flip], T.sliceCombPrune[S.slice]);
+  const h1 = Math.max(T.twistFlipPrune[S.twist * 2048 + S.flip], T.sliceTwistPrune[S.twist * 495 + S.slice], T.sliceFlipPrune[S.flip * 495 + S.slice]);
   for (let lim = h1; lim <= 13; lim++) {
-    let found = null;
+    // Collect ALL endpoints at this (minimal) depth and pick the one with the
+    // smallest (depth + h2): the first endpoint in DFS order is often a bad one
+    // (long phase-2), and a bad first solution loosens every improve pass.
+    let bestEnd = null, bestH2 = Infinity;
     loadCube(cube);
     STOP = false; ENUM_STOP = false;
     dfs1(0, lim, -1, (depth) => {
-      found = stack1.slice(0, depth);
-      return false; // stop at the first phase-1 endpoint of this depth
+      const h2 = endpointH2(cube, depth);
+      if (depth + h2 < bestH2) { bestH2 = depth + h2; bestEnd = stack1.slice(0, depth); }
+      return true; // keep enumerating this depth
     });
     if (STOP) return null; // budget exhausted
-    if (found) {
-      const end = applyMovesToCubie(cube, found);
+    if (bestEnd) {
+      const end = applyMovesToCubie(cube, bestEnd);
       loadCube(end);
       const p2 = phase2(16);
-      if (p2) return found.concat(p2);
+      if (p2) return bestEnd.concat(p2);
       if (STOP) return null;
-      // phase-2 too long for this endpoint: try the next phase-1 depth.
+      // phase-2 too long for the best endpoint: try the next phase-1 depth.
     }
   }
   return null;
@@ -582,8 +655,7 @@ function improve(cube, best, maxLen1) {
   const cands = [];
   dfs1(0, maxLen1, -1, (depth) => {
     if (nodes >= enumCap) return false; // stop enumerating; keep nodes for Pass B
-    loadPhase2Coords();
-    const h2 = Math.max(T.cornerSlicePrune[S.cperm * 24 + S.sperm], T.edgeSlicePrune[S.eperm * 24 + S.sperm]);
+    const h2 = endpointH2(cube, depth);
     if (depth + h2 < best.len) {
       cands.push({ depth, h2, moves: stack1.slice(0, depth) });
     }
@@ -591,14 +663,21 @@ function improve(cube, best, maxLen1) {
   });
   // Pass B: most promising first (even if the enumeration was cut short).
   cands.sort((a, b) => (a.depth + a.h2) - (b.depth + b.h2));
-  const TRY = Math.min(cands.length, 300);
+  const TRY = Math.min(cands.length, 500);
   for (let i = 0; i < TRY; i++) {
     if (nodes >= nodeLimit) return false;
     const c = cands[i];
     if (c.depth + c.h2 >= best.len) break; // remaining candidates cannot beat best
     const end = applyMovesToCubie(cube, c.moves);
     loadCube(end);
+    // Cap this phase-2 attempt: if it burns the cap without solving, abandon
+    // just this candidate (reset STOP, restore the axis limit) and try the next.
+    const savedLimit = nodeLimit; // == the axis cap (solveAxis sets it before improve)
+    nodeLimit = Math.min(savedLimit, nodes + P2_CAP);
     const p2 = phase2(best.len - c.depth - 1);
+    const capped = STOP && nodes < savedLimit;
+    nodeLimit = savedLimit;
+    if (capped) { STOP = false; continue; }
     if (p2) {
       const total = c.depth + p2.length;
       if (total < best.len) {
@@ -624,11 +703,13 @@ function improve(cube, best, maxLen1) {
 // measured worst cases (ax0-orig: i003 needs 303k; ax0-inv: i009 needs 288k);
 // a cap below those silently drops the orientation, which is what cost
 // i003 its 18-move solution in the first v2 attempt.
-const TOTAL_BUDGET_PER_CUBE = 1400000;
-const AX0_ORIG_BUDGET = 550000, AX0_ORIG_FIRST = 350000;
-const AX0_INV_BUDGET = 350000, AX0_INV_FIRST = 300000;
-const AX1_BUDGET = 250000, AX1_FIRST = 200000;
-const AX2_BUDGET = 250000, AX2_FIRST = 200000;
+const TOTAL_BUDGET_PER_CUBE = 3500000;
+const AX0_ORIG_BUDGET = 900000, AX0_ORIG_FIRST = 500000;
+const AX0_INV_BUDGET = 600000, AX0_INV_FIRST = 450000;
+const AX1_BUDGET = 500000, AX1_FIRST = 350000;
+const AX1_INV_BUDGET = 500000, AX1_INV_FIRST = 350000;
+const AX2_BUDGET = 500000, AX2_FIRST = 350000;
+const AX2_INV_BUDGET = 500000, AX2_INV_FIRST = 350000;
 
 // Solve one (possibly re-oriented) cube within a fixed node budget. `nodes`
 // is cumulative for the current cube and is NOT reset here, so the per-cube
@@ -652,18 +733,18 @@ function solveAxis(cube, axisBudget, firstCap) {
   // (depth 11). Stage 3: a fresh shallow pass while it keeps improving.
   nodeLimit = axisCap;
   STOP = false;
-  improve(cube, best, Math.min(best.len - 6, 10));
-  if (best.len > 19) {
+  improve(cube, best, Math.min(best.len - 6, 11));
+  if (best.len > 17) {
     nodeLimit = axisCap;
     STOP = false;
-    improve(cube, best, Math.min(best.len - 6, 11));
+    improve(cube, best, Math.min(best.len - 6, 12));
   }
   let guard = 0;
   while (guard++ < 2 && best.len > 14) {
     const lenBefore = best.len;
     nodeLimit = axisCap;
     STOP = false;
-    const ok = improve(cube, best, Math.min(best.len - 6, 10));
+    const ok = improve(cube, best, Math.min(best.len - 6, 11));
     if (!ok || best.len === lenBefore) break;
   }
   return best;
@@ -687,11 +768,24 @@ function solveCube(cube, totalBudget) {
   const inv0 = invertCubie(cube.cp, cube.co, cube.ep, cube.eo);
   const b0i = solveAxis(inv0, AX0_INV_BUDGET, AX0_INV_FIRST);
   if (b0i) consider({ moves: invertMoves(b0i.moves), len: b0i.len }, 0);
-  if (best && best.len <= 15) return best;
+  // Excellent already: skip the other axes and save the nodes for harder cubes.
+  if (best && best.len <= 16) return best;
+  // Axes 1-2, original AND inverse (all 6 views): a different axis can be much
+  // shorter for a given cube. The inverse is solved in the rotated frame, its
+  // moves inverted there, then mapped back to the original frame.
   for (let ax = 1; ax <= 2; ax++) {
     const rot = transformCubie(cube, ax);
-    consider(solveAxis(rot, ax === 1 ? AX1_BUDGET : AX2_BUDGET, ax === 1 ? AX1_FIRST : AX2_FIRST), ax);
-    if (best && best.len <= 15) break;
+    const bOrig = ax === 1 ? AX1_BUDGET : AX2_BUDGET;
+    const bFirst = ax === 1 ? AX1_FIRST : AX2_FIRST;
+    const bInv = ax === 1 ? AX1_INV_BUDGET : AX2_INV_BUDGET;
+    const bInvFirst = ax === 1 ? AX1_INV_FIRST : AX2_INV_FIRST;
+    consider(solveAxis(rot, bOrig, bFirst), ax);
+    const invR = invertCubie(rot.cp, rot.co, rot.ep, rot.eo);
+    const bRi = solveAxis(invR, bInv, bInvFirst);
+    // NOTE: pass the ROTATED-frame moves to consider(); it maps them back once.
+    // (Pre-mapping here would double-map, since consider() maps for axis != 0.)
+    if (bRi) consider({ moves: invertMoves(bRi.moves), len: bRi.len }, ax);
+    if (best && best.len <= 16) break;
   }
   return best;
 }
