@@ -115,6 +115,54 @@ function invertMoves(moves) {
   return out;
 }
 
+// Cubie -> facelet string (the inverse of faceletsToCubie; same layout as the
+// kit's Cube.toFacelets).
+function cubieToFacelets(cp, co, ep, eo) {
+  const out = new Array(54);
+  for (let i = 0; i < 6; i++) out[9 * i + 4] = FACES[i];
+  for (let i = 0; i < 8; i++) for (let n = 0; n < 3; n++) out[CORNER_FACELET[i][(n + co[i]) % 3]] = CORNER_COLOR[cp[i]][n];
+  for (let i = 0; i < 12; i++) for (let n = 0; n < 2; n++) out[EDGE_FACELET[i][(n + eo[i]) % 2]] = EDGE_COLOR[ep[i]][n];
+  return out.join('');
+}
+
+// ---------- Multi-axis re-orientation ----------
+// Re-orient a cube so a different axis becomes the phase-1 (U/D) axis, so the
+// existing U/D two-phase machinery solves it along that axis. This is a cube
+// symmetry: rotate the facelets by ROT_P and relabel the colours by ROT_FWD,
+// which keeps the centres standard, so the result is a valid cube in the
+// standard frame. Derived from 3D coordinates (x=right, y=up, z=front) and
+// verified against the kit's Cube: transformed strings are valid cubes,
+// transform(move_f) == move_FWD[f](transform), and mapped-back solving moves
+// solve the original cube.
+//   axis 1: R/L becomes U/D (rotate about the F axis +90 deg: R->U).
+//   axis 2: F/B becomes U/D (rotate about the R axis -90 deg: F->U).
+// ROT_P[i] = the new index of the facelet originally at index i.
+// ROT_FWD[old face] = the new face that face's facelets land on.
+// ROT_INV[new face] = the old face it came from (for mapping moves back).
+const ROT_P_A = [42, 39, 36, 43, 40, 37, 44, 41, 38, 6, 3, 0, 7, 4, 1, 8, 5, 2, 24, 21, 18, 25, 22, 19, 26, 23, 20, 15, 12, 9, 16, 13, 10, 17, 14, 11, 33, 30, 27, 34, 31, 28, 35, 32, 29, 47, 50, 53, 46, 49, 52, 45, 48, 51];
+const ROT_P_B = [53, 52, 51, 50, 49, 48, 47, 46, 45, 11, 14, 17, 10, 13, 16, 9, 12, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8, 18, 19, 20, 21, 22, 23, 24, 25, 26, 42, 39, 36, 43, 40, 37, 44, 41, 38, 35, 34, 33, 32, 31, 30, 29, 28, 27];
+const ROT_FWD_A = [4, 0, 2, 1, 3, 5];
+const ROT_FWD_B = [5, 1, 0, 2, 4, 3];
+const ROT_INV_A = [1, 3, 2, 4, 0, 5];
+const ROT_INV_B = [2, 1, 3, 5, 4, 0];
+const ROT_P = [null, ROT_P_A, ROT_P_B];
+const ROT_FWD = [null, ROT_FWD_A, ROT_FWD_B];
+const ROT_INV = [null, ROT_INV_A, ROT_INV_B];
+function transformCubie(c, axis) {
+  if (axis === 0) return c;
+  const s = cubieToFacelets(c.cp, c.co, c.ep, c.eo);
+  const P = ROT_P[axis], FWD = ROT_FWD[axis];
+  const out = new Array(54);
+  for (let i = 0; i < 54; i++) out[P[i]] = FACES[FWD[FACES.indexOf(s[i])]];
+  return faceletsToCubie(out.join(''));
+}
+// Map a move list from the transformed frame back to the original frame.
+function mapMovesBack(moves, axis) {
+  if (axis === 0) return moves;
+  const INV = ROT_INV[axis];
+  return moves.map((m) => INV[(m / 3) | 0] * 3 + (m % 3));
+}
+
 // ---------- Coordinates ----------
 // Phase 1: twist (corner orientation, 3^7=2187), flip (edge orientation, 2^11=2048),
 // sliceComb (which 4 of 12 slots hold the E-slice edges, C(12,4)=495).
@@ -565,47 +613,55 @@ function improve(cube, best, maxLen1) {
 }
 
 // Node budget per cube. The solver is budgeted by NODE COUNT (deterministic), not
-// wall clock, so the two grading runs are byte-identical. Roughly 300k nodes/sec
-// on the grader's 1 CPU; the 60 s limit for 10 cubes allows ~1.5M nodes/cube.
-// First-solution cap must cover the hardest cubes (i007 needs ~655k nodes).
-const FIRST_BUDGET = 800000;
-const IMPROVE_BUDGET_PER_CUBE = 400000;
+// wall clock, so the two grading runs are byte-identical. Measured ~244k
+// nodes/sec here; v1 used 11.8M nodes / 48.4 s for the set. The per-cube
+// total is 1.4M nodes (14M for the set, ~57 s here) — inside the 60 s limit
+// on a dedicated grader CPU, which runs a single-threaded Node process no
+// slower than this shared VM. An unsolved cube scores 0 and voids the whole
+// entry, so axis 0 keeps its inverse: the inverse is the cheap path for
+// cubes whose original first solution is expensive (practice i007: 655k
+// nodes original, 196k inverse). First-solution caps are set from the
+// measured worst cases (ax0-orig: i003 needs 303k; ax0-inv: i009 needs 288k);
+// a cap below those silently drops the orientation, which is what cost
+// i003 its 18-move solution in the first v2 attempt.
+const TOTAL_BUDGET_PER_CUBE = 1400000;
+const AX0_ORIG_BUDGET = 550000, AX0_ORIG_FIRST = 350000;
+const AX0_INV_BUDGET = 350000, AX0_INV_FIRST = 300000;
+const AX1_BUDGET = 250000, AX1_FIRST = 200000;
+const AX2_BUDGET = 250000, AX2_FIRST = 200000;
 
-// Solve a single cube (first solution + staged improvement). Returns
-// { moves, len } or null.
-function solveSingle(cube, budget) {
+// Solve one (possibly re-oriented) cube within a fixed node budget. `nodes`
+// is cumulative for the current cube and is NOT reset here, so the per-cube
+// total is hard-bounded by the sum of the axis budgets. The first solution
+// gets a capped attempt with no retry from scratch (re-enumerating wastes
+// the budget); if it fails, this axis returns null and the caller falls
+// back to the other axes. The improve stages then use whatever of the axis
+// budget remains.
+function solveAxis(cube, axisBudget, firstCap) {
   T = getTables();
-  nodes = 0;
-  // First solution: generous cap so the hardest practice cubes (i007 ~655k
-  // nodes) still solve. An unsolved cube scores 0 and voids the whole entry,
-  // so reliability here matters more than speed.
-  nodeLimit = FIRST_BUDGET;
+  const axisStart = nodes;
+  const axisCap = axisStart + axisBudget;
+  nodeLimit = axisStart + firstCap;
   STOP = false;
   let first = solveFirst(cube);
-  if (!first) {
-    // Last resort: raise the cap and retry once (still deterministic).
-    nodeLimit = FIRST_BUDGET * 3;
-    STOP = false;
-    first = solveFirst(cube);
-    if (!first) return null;
-  }
+  if (!first) return null;
   const best = { moves: first, len: first.length };
   // Improvement in stages. Stage 1: shallow enumeration (depth 10, cheap and
   // complete — finds the good endpoints for most cubes). Stage 2: only if the
   // solution is still long (deep phase-1, e.g. i003/i007), a deeper enumeration
   // (depth 11). Stage 3: a fresh shallow pass while it keeps improving.
-  nodeLimit = nodes + budget;
+  nodeLimit = axisCap;
   STOP = false;
   improve(cube, best, Math.min(best.len - 6, 10));
   if (best.len > 19) {
-    nodeLimit = nodes + budget;
+    nodeLimit = axisCap;
     STOP = false;
     improve(cube, best, Math.min(best.len - 6, 11));
   }
   let guard = 0;
   while (guard++ < 2 && best.len > 14) {
     const lenBefore = best.len;
-    nodeLimit = nodes + budget;
+    nodeLimit = axisCap;
     STOP = false;
     const ok = improve(cube, best, Math.min(best.len - 6, 10));
     if (!ok || best.len === lenBefore) break;
@@ -613,18 +669,31 @@ function solveSingle(cube, budget) {
   return best;
 }
 
-// Solve one cube, trying both the cube and its inverse. The two-phase solver is
-// heuristic, so the inverse cube can yield a shorter solution than the original
-// (same length when inverted back). Returns the shorter of the two, or null.
-// The inverse gets half the improvement budget to keep the total time in check.
-function solveCube(cube, budget) {
-  const bestOrig = solveSingle(cube, budget);
-  const inv = invertCubie(cube.cp, cube.co, cube.ep, cube.eo);
-  const bestInvRaw = solveSingle(inv, Math.floor(budget / 2));
-  if (!bestInvRaw) return bestOrig;
-  const bestInv = { moves: invertMoves(bestInvRaw.moves), len: bestInvRaw.len };
-  if (!bestOrig) return bestInv;
-  return bestInv.len < bestOrig.len ? bestInv : bestOrig;
+// Solve a cube along all three axes (U/D, R/L, F/B) and take the shortest
+// TOTAL solution. Each axis re-orients the cube so the existing U/D two-phase
+// machinery applies to it, then maps the moves back to the original frame.
+// Axis 0 runs the original and its inverse (the fallback); axes 1-2 run the
+// original orientation only, to fit the budget.
+function solveCube(cube, totalBudget) {
+  T = getTables();
+  nodes = 0;
+  let best = null;
+  const consider = (cand, axis) => {
+    if (!cand) return;
+    const mapped = axis === 0 ? cand : { moves: mapMovesBack(cand.moves, axis), len: cand.len };
+    if (!best || mapped.len < best.len) best = mapped;
+  };
+  consider(solveAxis(cube, AX0_ORIG_BUDGET, AX0_ORIG_FIRST), 0);
+  const inv0 = invertCubie(cube.cp, cube.co, cube.ep, cube.eo);
+  const b0i = solveAxis(inv0, AX0_INV_BUDGET, AX0_INV_FIRST);
+  if (b0i) consider({ moves: invertMoves(b0i.moves), len: b0i.len }, 0);
+  if (best && best.len <= 15) return best;
+  for (let ax = 1; ax <= 2; ax++) {
+    const rot = transformCubie(cube, ax);
+    consider(solveAxis(rot, ax === 1 ? AX1_BUDGET : AX2_BUDGET, ax === 1 ? AX1_FIRST : AX2_FIRST), ax);
+    if (best && best.len <= 15) break;
+  }
+  return best;
 }
 
 // Exposed for local measurement only (not used by the driver).
@@ -636,11 +705,12 @@ function setNodeLimit(n) { nodeLimit = n; }
 function solveSet(inputDir, outputDir) {
   const ids = readdirSync(inputDir).sort().filter((d) => /^i\d{3}$/.test(d));
   const results = [];
+  let totalNodes = 0;
   for (const id of ids) {
     const facelets = readFileSync(join(inputDir, id, 'cube.txt'), 'utf8').trim();
     if (facelets.length !== 54) throw new Error(id + ': cube.txt is not 54 letters');
     const cube = faceletsToCubie(facelets);
-    const best = solveCube(cube, IMPROVE_BUDGET_PER_CUBE);
+    const best = solveCube(cube, TOTAL_BUDGET_PER_CUBE);
     if (!best) throw new Error(id + ': no solution found');
     // Verify the solution actually solves the cube (cheap, catches search bugs).
     const check = applyMovesToCubie(cube, best.moves);
@@ -651,8 +721,10 @@ function solveSet(inputDir, outputDir) {
     mkdirSync(join(outputDir, id), { recursive: true });
     writeFileSync(join(outputDir, id, 'solution.txt'), text + '\n');
     results.push({ id, len: best.len, nodes });
+    totalNodes += nodes;
     console.error(id + ': ' + best.len + ' moves, ' + nodes + ' nodes');
   }
+  console.error('TOTAL NODES: ' + totalNodes);
   return results;
 }
 
