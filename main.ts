@@ -569,12 +569,11 @@ function improve(cube, best, maxLen1) {
 // on the grader's 1 CPU; the 60 s limit for 10 cubes allows ~1.5M nodes/cube.
 // First-solution cap must cover the hardest cubes (i007 needs ~655k nodes).
 const FIRST_BUDGET = 800000;
-const IMPROVE_BUDGET_PER_CUBE = 800000;
+const IMPROVE_BUDGET_PER_CUBE = 400000;
 
-// Solve one cube. Returns { moves, len } (a valid solution) or null.
-// budget = node budget for the improvement phase. A first solution is found with a
-// small fixed budget first so we always have a valid answer.
-function solveCube(cube, budget) {
+// Solve a single cube (first solution + staged improvement). Returns
+// { moves, len } or null.
+function solveSingle(cube, budget) {
   T = getTables();
   nodes = 0;
   // First solution: generous cap so the hardest practice cubes (i007 ~655k
@@ -612,6 +611,20 @@ function solveCube(cube, budget) {
     if (!ok || best.len === lenBefore) break;
   }
   return best;
+}
+
+// Solve one cube, trying both the cube and its inverse. The two-phase solver is
+// heuristic, so the inverse cube can yield a shorter solution than the original
+// (same length when inverted back). Returns the shorter of the two, or null.
+// The inverse gets half the improvement budget to keep the total time in check.
+function solveCube(cube, budget) {
+  const bestOrig = solveSingle(cube, budget);
+  const inv = invertCubie(cube.cp, cube.co, cube.ep, cube.eo);
+  const bestInvRaw = solveSingle(inv, Math.floor(budget / 2));
+  if (!bestInvRaw) return bestOrig;
+  const bestInv = { moves: invertMoves(bestInvRaw.moves), len: bestInvRaw.len };
+  if (!bestOrig) return bestInv;
+  return bestInv.len < bestOrig.len ? bestInv : bestOrig;
 }
 
 // Exposed for local measurement only (not used by the driver).
