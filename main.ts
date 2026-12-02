@@ -551,22 +551,26 @@ function getTables() {
   const cornerMove2 = buildCornerMove2();
   const edgeMove2 = buildEdgeMove2();
   const slicePermMove2 = buildSlicePermMove2();
+  const twistPrune = bfsPrune(2187, twistMove, 18, 0);
+  const flipPrune = bfsPrune(2048, flipMove, 18, 0);
+  const sliceCombPrune = bfsPrune(495, sliceCombMove, 18, 494);
+  const cornerPrune = bfsPrune(40320, cornerMove2, 10, 0);
+  const edgePrune = bfsPrune(40320, edgeMove2, 10, 0);
+  const slicePermPrune = bfsPrune(24, slicePermMove2, 10, 0);
+  const twistFlipPrune = buildTwistFlipPrune(twistMove, flipMove);
+  const sliceTwistPrune = buildSliceTwistPrune(twistMove, sliceCombMove);
+  const sliceFlipPrune = buildSliceFlipPrune(flipMove, sliceCombMove);
+  const cornerSlicePrune = buildCornerSlicePrune(cornerMove2, slicePermMove2);
+  const edgeSlicePrune = buildEdgeSlicePrune(edgeMove2, slicePermMove2);
+  const pdb = buildPDB();
   TABLES = {
     twistMove, flipMove, sliceCombMove, cornerMove2, edgeMove2, slicePermMove2,
-    twistPrune: bfsPrune(2187, twistMove, 18, 0),
-    flipPrune: bfsPrune(2048, flipMove, 18, 0),
-    sliceCombPrune: bfsPrune(495, sliceCombMove, 18, 494),
-    cornerPrune: bfsPrune(40320, cornerMove2, 10, 0),
-    edgePrune: bfsPrune(40320, edgeMove2, 10, 0),
-    slicePermPrune: bfsPrune(24, slicePermMove2, 10, 0),
-    twistFlipPrune: buildTwistFlipPrune(twistMove, flipMove),
-    sliceTwistPrune: buildSliceTwistPrune(twistMove, sliceCombMove),
-    sliceFlipPrune: buildSliceFlipPrune(flipMove, sliceCombMove),
-    cornerSlicePrune: buildCornerSlicePrune(cornerMove2, slicePermMove2),
-    edgeSlicePrune: buildEdgeSlicePrune(edgeMove2, slicePermMove2),
-    pdb: buildPDB(),
+    twistPrune, flipPrune, sliceCombPrune, cornerPrune, edgePrune, slicePermPrune,
+    twistFlipPrune, sliceTwistPrune, sliceFlipPrune, cornerSlicePrune, edgeSlicePrune,
+    pdb,
   };
   T = TABLES; // keep the search's table reference in sync
+  hoistTables();
   return TABLES;
 }
 
@@ -583,6 +587,39 @@ let STOP = false;       // set when the node budget is exhausted
 const stack1 = new Array(24); // phase-1 move stack
 const stack2 = new Array(24); // phase-2 move stack
 let T = null;           // prune/move tables (set in solveCube)
+// Hoisted table references (v13 speed): the hot loops index these directly
+// instead of going through T.xxx property loads on every node.
+let TF, ST, SF, TM, FM, SM, CSP, ESP, PDBD, CM2, EM2, SM2, PDBC, PDBE;
+function hoistTables() {
+  TF = T.twistFlipPrune; ST = T.sliceTwistPrune; SF = T.sliceFlipPrune;
+  TM = T.twistMove; FM = T.flipMove; SM = T.sliceCombMove;
+  CSP = T.cornerSlicePrune; ESP = T.edgeSlicePrune; PDBD = T.pdb.dist;
+  CM2 = T.cornerMove2; EM2 = T.edgeMove2; SM2 = T.slicePermMove2;
+  PDBC = T.pdb.cMove; PDBE = T.pdb.eMove;
+}
+// Allowed-move lists per last face (v13 speed): the face-exclusion rule
+// (same face, or the reverse of an opposite-face pair) is baked in once,
+// so the hot loops skip 18 divisions + 36 comparisons per node.
+// MOVES1[lf+1] = move indices (0..17) allowed after lastFace lf (-1..5).
+// MOVES2[lf+1] = P2 indices (0..9) allowed after lastFace lf.
+const MOVE_FACE = new Array(18);
+for (let m = 0; m < 18; m++) MOVE_FACE[m] = (m / 3) | 0;
+const P2FACE = P2.map((m) => (m / 3) | 0);
+const MOVES1 = [], MOVES2 = [];
+for (let lf = -1; lf <= 5; lf++) {
+  const a1 = [], a2 = [];
+  for (let m = 0; m < 18; m++) {
+    const f = MOVE_FACE[m];
+    if (f === lf || f === lf - 3) continue;
+    a1.push(m);
+  }
+  for (let i = 0; i < 10; i++) {
+    const f = P2FACE[i];
+    if (f === lf || f === lf - 3) continue;
+    a2.push(i);
+  }
+  MOVES1.push(a1); MOVES2.push(a2);
+}
 
 function loadCube(c) {
   S.cp = c.cp.slice(); S.co = c.co.slice(); S.ep = c.ep.slice(); S.eo = c.eo.slice();
@@ -612,61 +649,66 @@ function h2now() {
   return a > b ? (a > c ? a : c) : (b > c ? b : c);
 }
 
-// Phase-1 DFS: enumerates subgroup-H endpoints up to maxDepth. onSol(depth) is called
-// for each endpoint; it returns false to stop the enumeration (sets ENUM_STOP).
-// The search stops when the node budget is exhausted (sets STOP). Returns nothing;
-// callers check STOP / ENUM_STOP.
+// Phase-1 DFS (v13 speed): coordinates are passed as locals, not read from
+// the shared S object, so the hot loop touches no object properties except the
+// table rows. The h1 check is fail-fast: the strongest table (twistFlip) is
+// consulted first and prunes without the other two lookups when it alone
+// exceeds the remaining depth. The parent ALSO pre-checks the child's
+// twistFlip value before recursing (see below): ~92% of child calls are
+// pruned on entry, so skipping the call entirely saves the call overhead.
+// onSol(depth) is called for each endpoint; it returns false to stop the
+// enumeration (sets ENUM_STOP). The search stops when the node budget is
+// exhausted (sets STOP). Returns nothing; callers check STOP / ENUM_STOP.
 let ENUM_STOP = false;
-function dfs1(depth, maxDepth, lastFace, onSol) {
-  const h1 = Math.max(T.twistFlipPrune[S.twist * 2048 + S.flip], T.sliceTwistPrune[S.twist * 495 + S.slice], T.sliceFlipPrune[S.flip * 495 + S.slice]);
+function dfs1(depth, maxDepth, lastFace, onSol, twist, flip, slice) {
+  // Fail-fast h1: if any single table already exceeds the remaining depth,
+  // the max exceeds it too, so the node is pruned without the other lookups.
+  const a = TF[twist * 2048 + flip];
+  if (depth + a > maxDepth) return;
+  const b = ST[twist * 495 + slice];
+  if (depth + b > maxDepth) return;
+  const c = SF[flip * 495 + slice];
+  if (depth + c > maxDepth) return;
+  const h1 = a > b ? (a > c ? a : c) : (b > c ? b : c);
   if (h1 === 0) {
     if (!onSol(depth)) ENUM_STOP = true;
     return;
   }
-  if (depth + h1 > maxDepth || depth >= maxDepth) return;
+  if (depth >= maxDepth) return;
   if (++nodes > nodeLimit) { STOP = true; return; }
-  for (let m = 0; m < 18; m++) {
+  const moves = MOVES1[lastFace + 1];
+  for (let k = 0; k < moves.length; k++) {
     if (ENUM_STOP || STOP) return;
-    const face = (m / 3) | 0;
-    // No face twice running; opposite faces only in canonical order (U then D,
-    // R then L, F then B): the reverse adjacent pair is the same transformation,
-    // so enumerating one order is complete and cuts the branching factor.
-    if (face === lastFace || face === lastFace - 3) continue;
-    const ot = S.twist, of = S.flip, os = S.slice;
-    // Coordinate-only: the cubie is NOT maintained in the phase-1 search (the
-    // endpoint's phase-2 coordinates are replayed on demand by endpointH2).
-    S.twist = T.twistMove[m][ot];
-    S.flip = T.flipMove[m][of];
-    S.slice = T.sliceCombMove[m][os];
+    const m = moves[k];
+    const nt = TM[m][twist], nf = FM[m][flip], ns = SM[m][slice];
+    // Pre-check the child with the strongest heuristic alone: if it already
+    // exceeds the child's remaining depth, the child would be pruned on
+    // entry — skip the recursive call entirely (and its h1 recomputation).
+    // (h1 >= TF > remaining, so h1 > 0: never skips an endpoint.)
+    if (depth + 1 + TF[nt * 2048 + nf] > maxDepth) continue;
     stack1[depth] = m;
-    dfs1(depth + 1, maxDepth, face, onSol);
-    S.twist = ot; S.flip = of; S.slice = os;
+    dfs1(depth + 1, maxDepth, MOVE_FACE[m], onSol, nt, nf, ns);
   }
 }
 
-// Phase-2 DFS (moves restricted to P2). Returns the solution length (>=0) when the
-// cube is solved within maxDepth, -1 when not found, -2 when the budget is exhausted.
-function dfs2(depth, maxDepth, lastFace) {
-  const h2 = h2now();
+// Phase-2 DFS (v13 speed): coordinates as locals, h2 inlined (no h2now() call
+// per node). Returns the solution length (>=0) when the cube is solved within
+// maxDepth, -1 when not found, -2 when the budget is exhausted.
+function dfs2(depth, maxDepth, lastFace, cperm, eperm, sperm, pc, pe) {
+  const a = CSP[cperm * 24 + sperm];
+  const b = ESP[eperm * 24 + sperm];
+  let h2 = a > b ? a : b;
+  if (USE_PDB) { const c = PDBD[pc * 1320 + pe]; if (c > h2) h2 = c; }
   if (h2 === 0) return depth;
   if (depth + h2 > maxDepth || depth >= maxDepth) return -1;
   if (++nodes > nodeLimit) { STOP = true; return -2; }
-  for (let i = 0; i < 10; i++) {
-    const m = P2[i];
-    const face = (m / 3) | 0;
-    if (face === lastFace || face === lastFace - 3) continue;
-    const oc = S.cperm, oe = S.eperm, os = S.sperm, opc = S.pc, ope = S.pe;
-    // Coordinate-only: the cubie is NOT maintained in the phase-2 search.
-    S.cperm = T.cornerMove2[i][oc];
-    S.eperm = T.edgeMove2[i][oe];
-    S.sperm = T.slicePermMove2[i][os];
-    S.pc = T.pdb.cMove[i][opc];
-    S.pe = T.pdb.eMove[i][ope];
-    stack2[depth] = m;
-    const r = dfs2(depth + 1, maxDepth, face);
+  const moves = MOVES2[lastFace + 1];
+  for (let k = 0; k < moves.length; k++) {
+    const i = moves[k];
+    stack2[depth] = P2[i];
+    const r = dfs2(depth + 1, maxDepth, P2FACE[i], CM2[i][cperm], EM2[i][eperm], SM2[i][sperm], PDBC[i][pc], PDBE[i][pe]);
     if (r >= 0) return r;
     if (r === -2) return -2;
-    S.cperm = oc; S.eperm = oe; S.sperm = os; S.pc = opc; S.pe = ope;
   }
   return -1;
 }
@@ -678,7 +720,7 @@ function phase2(maxLen) {
   loadPhase2Coords();
   const h2 = h2now();
   for (let lim = h2; lim <= maxLen; lim++) {
-    const r = dfs2(0, lim, -1);
+    const r = dfs2(0, lim, -1, S.cperm, S.eperm, S.sperm, S.pc, S.pe);
     if (r === -2) return null;
     if (r >= 0) return stack2.slice(0, lim);
   }
@@ -735,7 +777,7 @@ function solveFirst(cube) {
       const h2 = endpointH2(cube, depth);
       if (depth + h2 < bestH2) { bestH2 = depth + h2; bestEnd = stack1.slice(0, depth); }
       return true; // keep enumerating this depth
-    });
+    }, S.twist, S.flip, S.slice);
     if (STOP) return null; // budget exhausted
     if (bestEnd) {
       const end = applyMovesToCubie(cube, bestEnd);
@@ -770,7 +812,7 @@ function improve(cube, best, maxLen1) {
       cands.push({ depth, h2, moves: stack1.slice(0, depth) });
     }
     return true; // keep enumerating
-  });
+  }, S.twist, S.flip, S.slice);
   // Pass B: most promising first (even if the enumeration was cut short).
   cands.sort((a, b) => (a.depth + a.h2) - (b.depth + b.h2));
   const TRY = Math.min(cands.length, 500);
@@ -826,7 +868,7 @@ function improveDeep(cube, best, maxLen1) {
       if (depth + h2 <= 16) return false;
     }
     return true; // keep enumerating
-  });
+  }, S.twist, S.flip, S.slice);
   // Pass B: most promising first (even if the enumeration was cut short).
   cands.sort((a, b) => (a.depth + a.h2) - (b.depth + b.h2));
   const TRY = Math.min(cands.length, 500);
@@ -850,6 +892,53 @@ function improveDeep(cube, best, maxLen1) {
         best.moves = c.moves.concat(p2);
         best.len = total;
         if (best.len <= 15) break; // excellent; stop early
+      }
+    }
+    if (STOP) return false;
+  }
+  return true;
+}
+
+// Deep improve WITHOUT the early stop (v12): full depth-13 enumeration,
+// collecting ALL candidates with depth+h2 < best.len. Used for the
+// ax2-inverse view of i008, whose winning 18-candidate (depth 13, h2 5) is
+// discovered at 7,666,112 nodes -- AFTER the production early stop would
+// have fired on a false sum-16 candidate at 4,362,927 nodes. The full
+// enumeration costs ~7.9M nodes (tuned budget); Pass B is cheap (~200 nodes).
+function improveDeepFull(cube, best, maxLen1) {
+  loadCube(cube);
+  STOP = false; ENUM_STOP = false;
+  const startNodes = nodes;
+  const enumCap = startNodes + Math.floor((nodeLimit - startNodes) * 0.95);
+  const cands = [];
+  dfs1(0, maxLen1, -1, (depth) => {
+    if (nodes >= enumCap) return false;
+    const h2 = endpointH2(cube, depth);
+    if (depth + h2 < best.len) {
+      cands.push({ depth, h2, moves: stack1.slice(0, depth) });
+    }
+    return true;
+  }, S.twist, S.flip, S.slice);
+  cands.sort((a, b) => (a.depth + a.h2) - (b.depth + b.h2));
+  const TRY = Math.min(cands.length, 500);
+  for (let i = 0; i < TRY; i++) {
+    if (nodes >= nodeLimit) return false;
+    const c = cands[i];
+    if (c.depth + c.h2 >= best.len) break;
+    const end = applyMovesToCubie(cube, c.moves);
+    loadCube(end);
+    const savedLimit = nodeLimit;
+    nodeLimit = Math.min(savedLimit, nodes + P2_CAP);
+    const p2 = phase2(best.len - c.depth - 1);
+    const capped = STOP && nodes < savedLimit;
+    nodeLimit = savedLimit;
+    if (capped) { STOP = false; continue; }
+    if (p2) {
+      const total = c.depth + p2.length;
+      if (total < best.len) {
+        best.moves = c.moves.concat(p2);
+        best.len = total;
+        if (best.len <= 15) break;
       }
     }
     if (STOP) return false;
@@ -886,16 +975,21 @@ const AX2_INV_BUDGET = 1500000, AX2_INV_FIRST = 1050000;
 // Views are tried ax2-orig first, then ax1-orig (the most productive rotated
 // views on the practice set); a view is skipped once best <= 16.
 const DEEP_TOTAL_BUDGET = 22000000;
-const DEEP_PER_VIEW_BUDGET = 12000000;
+const DEEP_PER_VIEW_BUDGET = 6000000; // v12: 12M -> 6M (i009 ax2 capped at 5.7M enum, saves 1.85M; i007 16-cand at 5,630,397 < 5.7M cap)
 const DEEP_MAXLEN1 = 13;
 let deepLeft = DEEP_TOTAL_BUDGET; // nodes remaining for the deep phase, set-wide
 
 // Inverse-deep budget (v11). One ax0-inverse view costs ~5.2M nodes (measured
 // i006, original improveDeep with PDB); the shared budget covers a single full
 // view, so only the first long cube (in ID order) gets it. Keeps the set
-// inside the 60 s wall (v8 ~50 s CPU + ~6 s for this stage).
+// inside the 60 s wall (v8 ~50 s CPU + ~4 s for this stage).
 let invDeepLeft = 5500000;
 const INV_DEEP_PER_VIEW_BUDGET = 5500000;
+// Second inverse-deep budget (v12): ax2-inverse view, no-early-stop variant.
+// i008 19 -> 18 via ax2-inverse; winning candidate discovered at 7,666,112
+// nodes, so the view budget is 8.3M (enumCap 7.885M). Shared across cubes.
+let invDeep2Left = 8300000;
+const INV_DEEP2_PER_VIEW_BUDGET = 8300000;
 
 // Solve one (possibly re-oriented) cube within a fixed node budget. `nodes`
 // is cumulative for the current cube and is NOT reset here, so the per-cube
@@ -1030,6 +1124,32 @@ function solveCube(cube, totalBudget) {
       const check = applyMovesToCubie(cube, mapped);
       if (isSolved(check.cp, check.co, check.ep, check.eo)) {
         best = { moves: mapped, len: dbest.len };
+      }
+    }
+    USE_PDB = false;
+  }
+  // Second inverse-deep view (v12): ax2-inverse with the no-early-stop
+  // variant. The production early stop would fire on a false sum-16
+  // candidate (i008 ax2-inv, 4.36M nodes) and miss the true 18-candidate
+  // (discovered at 7,666,112 nodes). Only runs while the shared ax2 budget
+  // remains; i006 (16 after ax0-inv) skips it, i008 takes it, i009 gets the
+  // leftover only.
+  if (best && best.len >= 19 && invDeep2Left > 0) {
+    USE_PDB = true;
+    const rot2 = transformCubie(cube, 2);
+    const inv2 = invertCubie(rot2.cp, rot2.co, rot2.ep, rot2.eo);
+    const dbest2 = { moves: [], len: best.len };
+    const viewBudget2 = Math.min(INV_DEEP2_PER_VIEW_BUDGET, invDeep2Left);
+    const before2 = nodes;
+    nodeLimit = nodes + viewBudget2;
+    STOP = false;
+    improveDeepFull(inv2, dbest2, DEEP_MAXLEN1);
+    invDeep2Left -= (nodes - before2);
+    if (dbest2.len < best.len) {
+      const mapped2 = mapMovesBack(invertMoves(dbest2.moves), 2);
+      const check2 = applyMovesToCubie(cube, mapped2);
+      if (isSolved(check2.cp, check2.co, check2.ep, check2.eo)) {
+        best = { moves: mapped2, len: dbest2.len };
       }
     }
     USE_PDB = false;
