@@ -692,24 +692,25 @@ function improve(cube, best, maxLen1) {
 }
 
 // Node budget per cube. The solver is budgeted by NODE COUNT (deterministic), not
-// wall clock, so the two grading runs are byte-identical. Measured ~244k
-// nodes/sec here; v1 used 11.8M nodes / 48.4 s for the set. The per-cube
-// total is 1.4M nodes (14M for the set, ~57 s here) — inside the 60 s limit
-// on a dedicated grader CPU, which runs a single-threaded Node process no
-// slower than this shared VM. An unsolved cube scores 0 and voids the whole
-// entry, so axis 0 keeps its inverse: the inverse is the cheap path for
-// cubes whose original first solution is expensive (practice i007: 655k
-// nodes original, 196k inverse). First-solution caps are set from the
-// measured worst cases (ax0-orig: i003 needs 303k; ax0-inv: i009 needs 288k);
-// a cap below those silently drops the orientation, which is what cost
-// i003 its 18-move solution in the first v2 attempt.
-const TOTAL_BUDGET_PER_CUBE = 3500000;
-const AX0_ORIG_BUDGET = 900000, AX0_ORIG_FIRST = 500000;
-const AX0_INV_BUDGET = 600000, AX0_INV_FIRST = 450000;
-const AX1_BUDGET = 500000, AX1_FIRST = 350000;
-const AX1_INV_BUDGET = 500000, AX1_INV_FIRST = 350000;
-const AX2_BUDGET = 500000, AX2_FIRST = 350000;
-const AX2_INV_BUDGET = 500000, AX2_INV_FIRST = 350000;
+// wall clock, so the two grading runs are byte-identical. v4 raised the budgets
+// 3x over v3 (measured: v3 7212.459 at 19.6s, x2 7322.089 at ~30s, x3 7408.289
+// at 35s on 1 CPU; x4 is identical to x3, so the search has converged at x3
+// and more budget does not help). The per-cube total is 10.5M nodes (~38.5M
+// for the set, ~35 s on 1 CPU) — inside the 60 s limit with margin. An
+// unsolved cube scores 0 and voids the whole entry, so axis 0 keeps its
+// inverse: the inverse is the cheap path for cubes whose original first
+// solution is expensive (practice i007: 655k nodes original, 196k inverse).
+// First-solution caps are set from the measured worst cases (ax0-orig: i003
+// needs 303k; ax0-inv: i009 needs 288k); a cap below those silently drops
+// the orientation, which is what cost i003 its 18-move solution in the
+// first v2 attempt.
+const TOTAL_BUDGET_PER_CUBE = 10500000;
+const AX0_ORIG_BUDGET = 2700000, AX0_ORIG_FIRST = 1500000;
+const AX0_INV_BUDGET = 1800000, AX0_INV_FIRST = 1350000;
+const AX1_BUDGET = 1500000, AX1_FIRST = 1050000;
+const AX1_INV_BUDGET = 1500000, AX1_INV_FIRST = 1050000;
+const AX2_BUDGET = 1500000, AX2_FIRST = 1050000;
+const AX2_INV_BUDGET = 1500000, AX2_INV_FIRST = 1050000;
 
 // Solve one (possibly re-oriented) cube within a fixed node budget. `nodes`
 // is cumulative for the current cube and is NOT reset here, so the per-cube
