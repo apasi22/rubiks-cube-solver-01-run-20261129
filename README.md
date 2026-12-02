@@ -31,9 +31,10 @@ misses those endpoints entirely (measured: depth-13 endpoints give i004 a
 - New deep phase in `solveCube`: cubes still >= 20 moves after the normal
   solve get a depth-13 enumeration on the rotated axes (ax2-orig first, then
   ax1-orig; original orientation only). A global deep budget
-  (`DEEP_TOTAL_BUDGET` = 16M nodes) caps the cost; a view is skipped once
-  best <= 16. The phase-2 heuristic is unchanged — the gain comes from
-  reaching better endpoints, not from a sharper heuristic.
+  (`DEEP_TOTAL_BUDGET` = 12M nodes) caps the cost; a view is skipped once
+  best <= 16. The enumeration stops early once an endpoint with
+  (depth + h2) <= 16 is found. The phase-2 heuristic is unchanged — the gain
+  comes from reaching better endpoints, not from a sharper heuristic.
 
 ## Measured (practice set, grade-local, 1 CPU)
 
@@ -42,8 +43,8 @@ misses those endpoints entirely (measured: depth-13 endpoints give i004 a
 | practice score (/1,000,000) | 740,829 | **793,368** (+52,539) |
 | mean moves | 18.10 | **17.30** |
 | per-cube moves | 16,17,16,20,17,19,20,19,20,17 | 16,17,16,**15**,17,19,**16**,19,20,17 |
-| runtime (bot, 1 CPU) | ~35 s | ~48 s (user) |
-| total nodes | 38.5M | 54.5M |
+| runtime (bot, 1 CPU) | ~35 s | ~43-44 s CPU (user) |
+| total nodes | 38.5M | 50.5M |
 
 Biggest gains: i004 20 -> **15** moves (ax2-orig, phase-1 13 + phase-2 2),
 i007 20 -> **16** (ax2-orig, phase-1 13 + phase-2 3). i009 stays at 20 —
@@ -57,7 +58,9 @@ allows.
 
 - `grade-local` (kit CLI, `--driver process`): score above, 10/10 solved,
   `l1.reproduced: true` (two runs byte-identical).
-- Runtime ~48 s CPU on 1 CPU, inside the 60 s limit (margin ~12 s).
+- Runtime ~43-44 s CPU on 1 CPU (two direct runs: 44.1 s / 42.5 s user),
+  inside the 60 s limit (margin ~16 s). Wall time on a shared VM varies
+  (58-65 s) with host load; on a dedicated 1-CPU grader it tracks CPU time.
 - Every solution is verified to solve its cube before being written.
 
 ## Files

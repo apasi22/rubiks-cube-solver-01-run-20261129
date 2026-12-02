@@ -709,6 +709,11 @@ function improveDeep(cube, best, maxLen1) {
     const h2 = endpointH2(cube, depth);
     if (depth + h2 < best.len) {
       cands.push({ depth, h2, moves: stack1.slice(0, depth) });
+      // Excellent candidate found (lower bound <= 16): stop enumerating and
+      // spend the nodes on phase-2 trials instead. A full depth-13
+      // enumeration costs ~5-11M nodes; the good endpoint is usually found
+      // well before the enumeration completes.
+      if (depth + h2 <= 16) return false;
     }
     return true; // keep enumerating
   });
@@ -765,12 +770,12 @@ const AX2_INV_BUDGET = 1500000, AX2_INV_FIRST = 1050000;
 
 // Deep-phase budget (v5). The deep phase enumerates phase-1 to depth 13 for
 // cubes still long (>= 20) after the normal solve. One depth-13 enumeration
-// costs ~5-11M nodes; the global cap keeps the set inside the 60 s wall
-// (v4 uses ~38.5M nodes / ~35 s; the deep phase adds at most ~16M nodes,
-// ~49 s total on 1 CPU). Views are tried ax2-orig first, then ax1-orig
-// (the most productive rotated views on the practice set); a view is skipped
-// once best <= 16.
-const DEEP_TOTAL_BUDGET = 16000000;
+// costs ~3-6M nodes with the early stop (up to ~11M without it); the global
+// cap keeps the set inside the 60 s wall (v4 uses ~38.5M nodes / ~35 s;
+// the deep phase adds at most ~12M nodes, ~44 s total CPU on 1 CPU).
+// Views are tried ax2-orig first, then ax1-orig (the most productive rotated
+// views on the practice set); a view is skipped once best <= 16.
+const DEEP_TOTAL_BUDGET = 12000000;
 const DEEP_PER_VIEW_BUDGET = 12000000;
 const DEEP_MAXLEN1 = 13;
 let deepLeft = DEEP_TOTAL_BUDGET; // nodes remaining for the deep phase, set-wide
