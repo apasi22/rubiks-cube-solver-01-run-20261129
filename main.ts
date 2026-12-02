@@ -890,6 +890,13 @@ const DEEP_PER_VIEW_BUDGET = 12000000;
 const DEEP_MAXLEN1 = 13;
 let deepLeft = DEEP_TOTAL_BUDGET; // nodes remaining for the deep phase, set-wide
 
+// Inverse-deep budget (v11). One ax0-inverse view costs ~5.2M nodes (measured
+// i006, original improveDeep with PDB); the shared budget covers a single full
+// view, so only the first long cube (in ID order) gets it. Keeps the set
+// inside the 60 s wall (v8 ~50 s CPU + ~6 s for this stage).
+let invDeepLeft = 5500000;
+const INV_DEEP_PER_VIEW_BUDGET = 5500000;
+
 // Solve one (possibly re-oriented) cube within a fixed node budget. `nodes`
 // is cumulative for the current cube and is NOT reset here, so the per-cube
 // total is hard-bounded by the sum of the axis budgets. The first solution
@@ -995,6 +1002,34 @@ function solveCube(cube, totalBudget) {
           best = { moves: mapped, len: dbest.len };
           break; // view ini memperbaiki best; jangan buang node ke view berikutnya
         }
+      }
+    }
+    USE_PDB = false;
+  }
+  // Inverse deep phase (v11): cubes still long (>= 19) after the normal solve
+  // and the original deep phase get a depth-13 phase-1 enumeration on the
+  // INVERSE cube (ax0 view). The original deep phase only tries original
+  // orientations; a cube whose best two-phase decomposition lives in the
+  // inverse view is invisible to it. Measured on practice: i006 19 -> 16
+  // via ax0-inverse (5.2M nodes, original improveDeep with PDB). i008 needs
+  // the no-early-stop variant (11.4M) which does not fit the 60 s budget,
+  // so only ax0-inverse with the original improveDeep is tried here, and
+  // only while the shared inverse budget remains (one cube's view).
+  if (best && best.len >= 19 && invDeepLeft > 0) {
+    USE_PDB = true;
+    const inv = invertCubie(cube.cp, cube.co, cube.ep, cube.eo);
+    const dbest = { moves: [], len: best.len };
+    const viewBudget = Math.min(INV_DEEP_PER_VIEW_BUDGET, invDeepLeft);
+    const before = nodes;
+    nodeLimit = nodes + viewBudget;
+    STOP = false;
+    improveDeep(inv, dbest, DEEP_MAXLEN1);
+    invDeepLeft -= (nodes - before);
+    if (dbest.len < best.len) {
+      const mapped = invertMoves(dbest.moves);
+      const check = applyMovesToCubie(cube, mapped);
+      if (isSolved(check.cp, check.co, check.ep, check.eo)) {
+        best = { moves: mapped, len: dbest.len };
       }
     }
     USE_PDB = false;
