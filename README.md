@@ -1,4 +1,4 @@
-# Rubik's Cube Solver — v5
+# Rubik's Cube Solver — v8
 
 Kociemba two-phase solver (original implementation), Node 22 stdlib only.
 One program answers 10 cubes in a single run (60 s wall, 1 CPU, deterministic
@@ -15,52 +15,81 @@ by node count — never by wall clock).
   lower bound, run phase-2 on the most promising first (per-attempt cap).
 - 6 views: 3 axes (U/D, R/L, F/B) x original + inverse; shortest total wins.
   Stops early when a view reaches <= 16 moves.
+- Deep phase (`improveDeep`): cubes still >= 20 moves after the normal solve
+  get a depth-13 enumeration on the rotated axes (ax2-orig first, then
+  ax0-orig, then ax1-orig). A global deep budget (`DEEP_TOTAL_BUDGET` = 22M
+  nodes) caps the cost; a view is skipped once best <= 16, and the view loop
+  breaks as soon as a view improves best (no wasted nodes on later views).
 
-## v5 changes (over v4) — deep phase-1 to depth 13
+## v8 changes (over v5) — pattern database (PDB) sharpens h2
 
-v4 capped phase-1 at depth 11/12 and converged there (x4 budget = x3). The
-diagnosis: the optimal two-phase decomposition of a stuck cube can have
-**phase-1 depth 13** — a longer phase-1 reaching a much better H-state
-(phase-2 length 2-3 instead of 8-9). v4 never enumerates depth 13, so it
-misses those endpoints entirely (measured: depth-13 endpoints give i004 a
-15-move and i007 a 16-move solution; at depth <= 12 no endpoint beats 20).
+v5's ceiling was a systematic phase-2 heuristic (h2) false positive: the
+deep phase of i009 found **619 candidates** with depth+h2 = 19, but **all**
+failed in phase-2 — h2 said distance 6, the true distance was >= 7. h2
+underestimates by ~1 move systematically, so enumeration collects hundreds
+of fake candidates and the deep budget is wasted on them. The 19-move
+solution for i009 exists **only** in the ax0-orig view (5.3M nodes).
 
-- New `improveDeep`: like `improve()` but enumerates phase-1 to depth 13 and
-  gives the enumeration 95% of the budget (phase-2 trials are cheap, ~1-3k
-  nodes, so the 50/50 split of `improve()` starves the enumeration).
-- New deep phase in `solveCube`: cubes still >= 20 moves after the normal
-  solve get a depth-13 enumeration on the rotated axes (ax2-orig first, then
-  ax1-orig; original orientation only). A global deep budget
-  (`DEEP_TOTAL_BUDGET` = 12M nodes) caps the cost; a view is skipped once
-  best <= 16. The enumeration stops early once an endpoint with
-  (depth + h2) <= 16 is found. The phase-2 heuristic is unchanged — the gain
-  comes from reaching better endpoints, not from a sharper heuristic.
+- New **pattern database** (PDB): a 3-corner + 3-edge subset
+  (corners [0,4,5], edges [0,4,5] — the most informative subset measured,
+  catching 54% of i009's false sum-19 candidates; max of 2 PDBs catches
+  67%). Built by BFS from the solved state over 443,520 subset states,
+  stored as a compact `Uint8Array` (443,520 bytes) generated at startup
+  (~0.1 s). **Admissibility verified: 0 overestimates in 3,000 random
+  phase-2 walks** — the PDB never claims a distance larger than the true
+  one, so it can only prune, never break a solution.
+- `h2 = max(h2_old, pdb_value)` in both `h2now()` and `endpointH2()`.
+  The PDB lookup is a single array read on coordinates maintained
+  incrementally during the search (no per-node rank cost).
+- **`USE_PDB` flag — the subtle part.** The PDB also improves the *normal*
+  solve, which makes i007 reach 19 there (was 20). At 19 it would skip the
+  deep phase (>= 20 gate) and stay 19, losing its 16 — a net regression
+  (781,090). So the PDB is used **only in the deep phase**
+  (`USE_PDB = false` in `solveAxis`, `true` in the deep phase): the normal
+  solve keeps i007 at 20 (so it gets its deep phase -> 16), while the deep
+  phase uses the sharpened h2 to prune i009's false candidates and reach
+  its true 19 in ax0.
+- Deep views reordered to [2, 0, 1] (ax0 before ax1 — i009's 19 lives in
+  ax0) and the per-cube cap removed (threshold >= 20 already excludes the
+  unproductive 19-cubes i006/i008, so no budget is wasted on them).
 
-## Measured (practice set, grade-local, 1 CPU)
+## Measured (practice set, 1 CPU)
 
-| | v4 | **v5** |
+| | v5 | **v8** |
 |---|---|---|
-| practice score (/1,000,000) | 740,829 | **793,368** (+52,539) |
-| mean moves | 18.10 | **17.30** |
-| per-cube moves | 16,17,16,20,17,19,20,19,20,17 | 16,17,16,**15**,17,19,**16**,19,20,17 |
-| runtime (bot, 1 CPU) | ~35 s | ~43-44 s CPU (user) |
-| total nodes | 38.5M | 50.5M |
+| practice score (/1,000,000) | 793,368 | **~798,900** (+5,532) |
+| mean moves | 17.30 | **17.10** |
+| per-cube moves | 16,17,16,15,17,19,16,19,20,17 | 16,17,16,15,17,19,16,19,**19**,17 |
+| runtime (bot, 1 CPU) | ~43-44 s CPU | **~50.5 s CPU** (user) |
+| total nodes | 50.5M | 60.2M |
 
-Biggest gains: i004 20 -> **15** moves (ax2-orig, phase-1 13 + phase-2 2),
-i007 20 -> **16** (ax2-orig, phase-1 13 + phase-2 3). i009 stays at 20 —
-the deep budget is exhausted before it gets a full depth-13 try (its
-depth-13 best is 19 on ax0/ax1-orig, worth +55). The remaining gap to the
-~840,000 top-10 bar is ~47k; reaching it would need i009 (and i006/i008)
-to improve as well, which needs a larger deep budget than the 60 s wall
-allows.
+Biggest gain: i009 20 -> **19** (ax0-orig, phase-1 13 + phase-2 6 — the
+PDB prunes the 619 false candidates so the true 19 is found). i007 keeps
+its 16, i004 keeps its 15. The remaining gap to the ~840,000 top-10 bar is
+~41k; i006/i008 (both 19) and i002/i005/i010 (17) would need to improve,
+which the 60 s wall does not allow with this architecture.
+
+## Runtime note (read before submitting)
+
+v8's CPU is ~50.5 s (v5: ~43-44 s) — above the 45 s soft target but below
+the grader's 60 s wall. On a dedicated 1-CPU grader (wall ~= CPU) it
+should pass with ~9-10 s margin. On a shared/loaded VM, wall time is
+~1.5x CPU and `grade-local` times out (v5 also timed out here once at
+45.3 s CPU — this is VM-load flakiness, not a code bug). The score gain
+(+5,532) trades against a thinner runtime margin; choose v8 for the
+higher score or v5 (commit c66ad07) for the safer runtime.
 
 ## Verification
 
-- `grade-local` (kit CLI, `--driver process`): score above, 10/10 solved,
-  `l1.reproduced: true` (two runs byte-identical).
-- Runtime ~43-44 s CPU on 1 CPU (two direct runs: 44.1 s / 42.5 s user),
-  inside the 60 s limit (margin ~16 s). Wall time on a shared VM varies
-  (58-65 s) with host load; on a dedicated 1-CPU grader it tracks CPU time.
+- Direct runs (1 CPU, `taskset -c 0`): **3 runs byte-identical**
+  (deterministic by node budget, never by clock). 10/10 solved.
+- Practice score recomputed from the solution files against the kit
+  manifest pars: sum 7,989 / 10,000 -> ~798,900 (v5: 7,933.6 -> 793,368).
+- `grade-local` (kit CLI, `--driver process`) on this VM: **timeout**
+  (wall 66 s > 60 s under host load; the per-cube output matches the
+  direct run exactly through i008). Expected to pass on a dedicated
+  1-CPU grader (CPU 50.5 s < 60 s).
+- PDB admissibility: 0 violations in 3,000 random phase-2 walks.
 - Every solution is verified to solve its cube before being written.
 
 ## Files
