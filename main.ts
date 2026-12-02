@@ -691,6 +691,57 @@ function improve(cube, best, maxLen1) {
   return true;
 }
 
+// Deep improve (v5): like improve() but enumerates phase-1 to depth 13 and
+// gives the enumeration almost the whole budget. The v4 solver caps phase-1
+// at depth 11/12; the optimal two-phase decomposition of a stuck cube can
+// have phase-1 depth 13 (a longer phase-1 reaching a much better H-state,
+// e.g. phase-2 length 2-3, total 15-16 instead of 20). Pass B (phase-2
+// trials) is cheap (~1-3k nodes total), so the 50/50 split of improve()
+// starves the enumeration; here the enumeration gets 95% of the budget.
+function improveDeep(cube, best, maxLen1) {
+  loadCube(cube);
+  STOP = false; ENUM_STOP = false;
+  const startNodes = nodes;
+  const enumCap = startNodes + Math.floor((nodeLimit - startNodes) * 0.95);
+  const cands = [];
+  dfs1(0, maxLen1, -1, (depth) => {
+    if (nodes >= enumCap) return false; // stop enumerating; keep nodes for Pass B
+    const h2 = endpointH2(cube, depth);
+    if (depth + h2 < best.len) {
+      cands.push({ depth, h2, moves: stack1.slice(0, depth) });
+    }
+    return true; // keep enumerating
+  });
+  // Pass B: most promising first (even if the enumeration was cut short).
+  cands.sort((a, b) => (a.depth + a.h2) - (b.depth + b.h2));
+  const TRY = Math.min(cands.length, 500);
+  for (let i = 0; i < TRY; i++) {
+    if (nodes >= nodeLimit) return false;
+    const c = cands[i];
+    if (c.depth + c.h2 >= best.len) break; // remaining candidates cannot beat best
+    const end = applyMovesToCubie(cube, c.moves);
+    loadCube(end);
+    // Cap this phase-2 attempt: if it burns the cap without solving, abandon
+    // just this candidate (reset STOP, restore the limit) and try the next.
+    const savedLimit = nodeLimit;
+    nodeLimit = Math.min(savedLimit, nodes + P2_CAP);
+    const p2 = phase2(best.len - c.depth - 1);
+    const capped = STOP && nodes < savedLimit;
+    nodeLimit = savedLimit;
+    if (capped) { STOP = false; continue; }
+    if (p2) {
+      const total = c.depth + p2.length;
+      if (total < best.len) {
+        best.moves = c.moves.concat(p2);
+        best.len = total;
+        if (best.len <= 15) break; // excellent; stop early
+      }
+    }
+    if (STOP) return false;
+  }
+  return true;
+}
+
 // Node budget per cube. The solver is budgeted by NODE COUNT (deterministic), not
 // wall clock, so the two grading runs are byte-identical. v4 raised the budgets
 // 3x over v3 (measured: v3 7212.459 at 19.6s, x2 7322.089 at ~30s, x3 7408.289
@@ -711,6 +762,18 @@ const AX1_BUDGET = 1500000, AX1_FIRST = 1050000;
 const AX1_INV_BUDGET = 1500000, AX1_INV_FIRST = 1050000;
 const AX2_BUDGET = 1500000, AX2_FIRST = 1050000;
 const AX2_INV_BUDGET = 1500000, AX2_INV_FIRST = 1050000;
+
+// Deep-phase budget (v5). The deep phase enumerates phase-1 to depth 13 for
+// cubes still long (>= 20) after the normal solve. One depth-13 enumeration
+// costs ~5-11M nodes; the global cap keeps the set inside the 60 s wall
+// (v4 uses ~38.5M nodes / ~35 s; the deep phase adds at most ~16M nodes,
+// ~49 s total on 1 CPU). Views are tried ax2-orig first, then ax1-orig
+// (the most productive rotated views on the practice set); a view is skipped
+// once best <= 16.
+const DEEP_TOTAL_BUDGET = 16000000;
+const DEEP_PER_VIEW_BUDGET = 12000000;
+const DEEP_MAXLEN1 = 13;
+let deepLeft = DEEP_TOTAL_BUDGET; // nodes remaining for the deep phase, set-wide
 
 // Solve one (possibly re-oriented) cube within a fixed node budget. `nodes`
 // is cumulative for the current cube and is NOT reset here, so the per-cube
@@ -787,6 +850,35 @@ function solveCube(cube, totalBudget) {
     // (Pre-mapping here would double-map, since consider() maps for axis != 0.)
     if (bRi) consider({ moves: invertMoves(bRi.moves), len: bRi.len }, ax);
     if (best && best.len <= 16) break;
+  }
+  // Deep phase (v5): cubes still long (>= 20) after the normal solve get a
+  // depth-13 phase-1 enumeration on the rotated axes. The v4 solver caps
+  // phase-1 at depth 12, but the optimal two-phase decomposition of a stuck
+  // cube can have phase-1 depth 13 (longer phase-1, much shorter phase-2).
+  // Only the original orientation of ax2/ax1 is tried (it already yields the
+  // improvements on the practice set); the global deep budget caps the cost.
+  if (best && best.len >= 20 && deepLeft > 0) {
+    for (const ax of [2, 1]) {
+      if (best.len <= 16) break;
+      if (deepLeft <= 0) break;
+      const rot = transformCubie(cube, ax);
+      // Dummy incumbent in the rotated frame: only its length matters (the
+      // threshold improveDeep must beat); moves are filled in when it improves.
+      const dbest = { moves: [], len: best.len };
+      const viewBudget = Math.min(DEEP_PER_VIEW_BUDGET, deepLeft);
+      const before = nodes;
+      nodeLimit = nodes + viewBudget;
+      STOP = false;
+      improveDeep(rot, dbest, DEEP_MAXLEN1);
+      deepLeft -= (nodes - before);
+      if (dbest.len < best.len) {
+        const mapped = mapMovesBack(dbest.moves, ax);
+        const check = applyMovesToCubie(cube, mapped);
+        if (isSolved(check.cp, check.co, check.ep, check.eo)) {
+          best = { moves: mapped, len: dbest.len };
+        }
+      }
+    }
   }
   return best;
 }
